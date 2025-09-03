@@ -50,8 +50,11 @@ class VAEAC(Module):
         """
         Copy batch of objects and zero unobserved features.
         """
-        observed = torch.tensor(batch)
-        observed[mask.byte()] = 0
+        #observed = torch.tensor(batch)
+        #observed[mask] = 0
+        observed = batch.clone()  # safer than torch.tensor(batch)
+        mask = mask.bool()        # ensure bool for indexing
+        observed[mask] = 0
         return observed
 
     def make_latent_distributions(self, batch, mask, no_proposal=False):

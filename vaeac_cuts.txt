@@ -1,0 +1,495 @@
+from argparse import ArgumentParser
+from copy import deepcopy
+from importlib import import_module
+from math import ceil
+from os.path import exists, join
+from sys import stderr
+
+import numpy as np
+import torch
+from torch.utils.data import DataLoader
+from tqdm import tqdm
+
+from datasets import compute_normalization
+from imputation_networks import get_imputation_networks
+from train_utils import extend_batch, get_validation_iwae
+from VAEAC import VAEAC
+
+
+class ArgParseRange:
+    """
+    List with this element restricts the argument to be
+    in range [start, end].
+    """
+    def __init__(self, start, end):
+        self.start = start
+        self.end = end
+
+    def __eq__(self, other):
+        return self.start <= other <= self.end
+
+    def __repr__(self):
+        return '{0}...{1}'.format(self.start, self.end)
+
+
+parser = ArgumentParser(description='Missing Features Multiple Imputation.')
+
+parser.add_argument('--input_file', type=str, action='store', required=True,
+                    help='Path to the input .tsv file. ' +
+                         'NaNs are missing values.')
+
+parser.add_argument('--output_file', type=str, action='store', required=True,
+                    help='Path to the output .tsv file.')
+
+parser.add_argument('--num_imputations', type=int, action='store', default=5,
+                    help='Number of imputations to generate per object. ' +
+                         'Default: 5.')
+
+parser.add_argument('--one_hot_max_sizes', action='store', type=int,
+                    nargs='+', required=True,
+                    help='The space-separated list of one-hot max sizes ' +
+                         'for categorical features and 0 or 1 ' +
+                         'for real-valued ones. A categorical feature ' +
+                         'is supposed to be a column of integers ' +
+                         'from 0 to K-1, where K is one-hot max size ' +
+                         'for the feature. The length of the list ' +
+                         'must be equal to the number of columns ' +
+                         'in the data.')
+
+parser.add_argument('--epochs', type=int, action='store', required=True,
+                    help='Number epochs to train VAEAC.')
+
+parser.add_argument('--validation_ratio', type=float, action='store',
+                    choices=[ArgParseRange(0, 1)], required=True,
+                    help='The proportion of objects ' +
+                         'to include in the validation set.')
+
+parser.add_argument('--validation_iwae_num_samples', type=int, action='store',
+                    default=25,
+                    help='Number of samples per object to estimate IWAE ' +
+                         'on the validation set. Default: 25.')
+
+parser.add_argument('--validations_per_epoch', type=int, action='store',
+                    default=1,
+                    help='Number of IWAE estimations on the validation set ' +
+                         'per one epoch on the training set. Default: 1.')
+
+parser.add_argument('--use_last_checkpoint', action='store_true',
+                    default=False,
+                    help='By default the model with the best ' +
+                         'validation IWAE is used to generate ' +
+                         'imputations. This flag forces the last model ' +
+                         'to be used.')
+
+args = parser.parse_args()
+
+one_hot_max_sizes = args.one_hot_max_sizes
+
+# Read and normalize input data
+raw_data = np.loadtxt(args.input_file, delimiter='\t')
+raw_data = torch.from_numpy(raw_data).float()
+norm_mean, norm_std = compute_normalization(raw_data, one_hot_max_sizes)
+norm_std = torch.max(norm_std, torch.tensor(1e-9))
+data = (raw_data - norm_mean[None]) / norm_std[None]
+
+# Default parameters which are not supposed to be changed from user interface
+use_cuda = torch.cuda.is_available()
+verbose = True
+# Non-zero number of workers cause nasty warnings because of some bug in
+# multiprocess library. It might be fixed now, but anyway there is no need
+# to have a lot of workers for dataloader over in-memory tabular data.
+num_workers = 0
+
+# design all necessary networks and learning parameters for the dataset
+networks = get_imputation_networks(one_hot_max_sizes)
+
+# build VAEAC on top of returned network, optimizer on top of VAEAC,
+# extract optimization parameters and mask generator
+model = VAEAC(
+    networks['reconstruction_log_prob'],
+    networks['proposal_network'],
+    networks['prior_network'],
+    networks['generative_network']
+)
+if use_cuda:
+    model = model.cuda()
+optimizer = networks['optimizer'](model.parameters())
+batch_size = networks['batch_size']
+mask_generator = networks['mask_generator']
+vlb_scale_factor = networks.get('vlb_scale_factor', 1)
+
+# train-validation split
+val_size = ceil(len(data) * args.validation_ratio)
+val_indices = np.random.choice(len(data), val_size, False)
+val_indices_set = set(val_indices)
+train_indices = [i for i in range(len(data)) if i not in val_indices_set]
+train_data = data[train_indices]
+val_data = data[val_indices]
+
+# initialize dataloaders
+dataloader = DataLoader(train_data, batch_size=batch_size, shuffle=True,
+                        num_workers=num_workers, drop_last=False)
+val_dataloader = DataLoader(val_data, batch_size=batch_size, shuffle=True,
+                            num_workers=num_workers, drop_last=False)
+
+# number of batches after which it is time to do validation
+validation_batches = ceil(len(dataloader) / args.validations_per_epoch)
+
+# a list of validation IWAE estimates
+validation_iwae = []
+# a list of running variational lower bounds on the train set
+train_vlb = []
+# the length of two lists above is the same because the new
+# values are inserted into them at the validation checkpoints only
+
+# best model state according to the validation IWAE
+best_state = None
+
+# main train loop
+for epoch in range(args.epochs):
+
+    iterator = dataloader
+    avg_vlb = 0
+    if verbose:
+        print('Epoch %d...' % (epoch + 1), file=stderr, flush=True)
+        iterator = tqdm(iterator)
+
+    # one epoch
+    for i, batch in enumerate(iterator):
+
+        # the time to do a checkpoint is at start and end of the training
+        # and after processing validation_batches batches
+        if any([
+                    i == 0 and epoch == 0,
+                    i % validation_batches == validation_batches - 1,
+                    i + 1 == len(dataloader)
+                ]):
+            val_iwae = get_validation_iwae(val_dataloader, mask_generator,
+                                           batch_size, model,
+                                           args.validation_iwae_num_samples,
+                                           verbose)
+            validation_iwae.append(val_iwae)
+            train_vlb.append(avg_vlb)
+
+            # if current model validation IWAE is the best validation IWAE
+            # over the history of training, the current state
+            # is saved to best_state variable
+            if max(validation_iwae[::-1]) <= val_iwae:
+                best_state = deepcopy({
+                    'epoch': epoch,
+                    'model_state_dict': model.state_dict(),
+                    'optimizer_state_dict': optimizer.state_dict(),
+                    'validation_iwae': validation_iwae,
+                    'train_vlb': train_vlb,
+                })
+
+            if verbose:
+                print(file=stderr)
+                print(file=stderr)
+
+        # if batch size is less than batch_size, extend it with objects
+        # from the beginning of the dataset
+        batch = extend_batch(batch, dataloader, batch_size)
+
+        # generate mask and do an optimizer step over the mask and the batch
+        mask = mask_generator(batch)
+        optimizer.zero_grad()
+        if use_cuda:
+            batch = batch.cuda()
+            mask = mask.cuda()
+        vlb = model.batch_vlb(batch, mask).mean()
+        (-vlb / vlb_scale_factor).backward()
+        optimizer.step()
+
+        # update running variational lower bound average
+        avg_vlb += (float(vlb) - avg_vlb) / (i + 1)
+        if verbose:
+            iterator.set_description('Train VLB: %g' % avg_vlb)
+
+# if use doesn't set use_last_checkpoint flag,
+# use the best model according to the validation IWAE
+if not args.use_last_checkpoint:
+    model.load_state_dict(best_state['model_state_dict'])
+
+# build dataloader for the whole input data
+dataloader = DataLoader(data, batch_size=batch_size,
+                        shuffle=False, num_workers=num_workers,
+                        drop_last=False)
+
+# prepare the store for the imputations
+results = []
+for i in range(args.num_imputations):
+    results.append([])
+
+iterator = dataloader
+if verbose:
+    iterator = tqdm(iterator)
+
+# impute missing values for all input data
+for batch in iterator:
+
+    # if batch size is less than batch_size, extend it with objects
+    # from the beginning of the dataset
+    batch_extended = torch.tensor(batch)
+    batch_extended = extend_batch(batch_extended, dataloader, batch_size)
+
+    if use_cuda:
+        batch = batch.cuda()
+        batch_extended = batch_extended.cuda()
+
+    # compute the imputation mask
+    mask_extended = torch.isnan(batch_extended).float()
+
+    # compute imputation distributions parameters
+    with torch.no_grad():
+        samples_params = model.generate_samples_params(batch_extended,
+                                                       mask_extended,
+                                                       args.num_imputations)
+        samples_params = samples_params[:batch.shape[0]]
+
+    # make a copy of batch with zeroed missing values
+    mask = torch.isnan(batch)
+    batch_zeroed_nans = torch.tensor(batch)
+    batch_zeroed_nans[mask] = 0
+
+    # impute samples from the generative distributions into the data
+    # and save it to the results
+    for i in range(args.num_imputations):
+        sample_params = samples_params[:, i]
+        sample = networks['sampler'](sample_params)
+        sample[(1 - mask).byte()] = 0
+        sample += batch_zeroed_nans
+        results[i].append(torch.tensor(sample, device='cpu'))
+
+# concatenate all batches into one [n x K x D] tensor,
+# where n in the number of objects, K is the number of imputations
+# and D is the dimensionality of one object
+for i in range(len(results)):
+    results[i] = torch.cat(results[i]).unsqueeze(1)
+result = torch.cat(results, 1)
+
+# reshape result, undo normalization and save it
+result = result.view(result.shape[0] * result.shape[1], result.shape[2])
+result = result * norm_std[None] + norm_mean[None]
+np.savetxt(args.output_file, result.numpy(), delimiter='\t')
+
+########
+
+python ../impute.py --input_file train_test_split/marfan_data_v1.tsv \
+                    --output_file imputations/marfan_imputed.tsv \
+                    --one_hot_max_sizes 1 1 1 1 1 1 1 1 1 2 2 4 2 2 2 3 4 2 2 5 \
+                    --num_imputations 10 --epochs 300 --validation_ratio 0.2
+
+python ../train_vaeac.py --input_file train_test_split/marfan_data_v1.tsv \
+                    --one_hot_max_sizes 1 1 1 1 1 1 1 1 1 2 2 4 2 2 2 3 4 2 2 5 \
+                    --epochs 20 --validation_ratio 0.2
+
+
+python ../train_vaeac.py \
+    --input_file train_test_split/marfan_train_val.tsv \
+    --one_hot_max_sizes 1 1 1 1 1 1 1 1 1 2 2 4 2 2 2 3 4 2 2 5 \
+    --epochs 50 \
+    --validation_ratio 0.2 \
+    --model_file models/marfan_vaeac_trained.pt \
+    --metadata_file models/marfan_meta_trained.pkl
+
+python ../conditional_impute.py \
+    --input_file train_test_split/marfan_test.tsv \
+    --output_file imputations/marfan_test_conditional2.tsv \
+    --model_file models/marfan_vaeac_trained.pt \
+    --metadata_file models/marfan_meta_trained.pkl \
+    --mask_columns 0 \
+    --num_imputations 1
+
+python ../conditional_impute.py \
+    --input_file train_test_split/marfan_data_v1.tsv \
+    --output_file imputations/marfan_conditional.tsv \
+    --model_file models/marfan_vaeac.pt \
+    --metadata_file models/marfan_meta.pkl \
+    --mask_columns 0 1 \
+    --num_imputations 10
+
+###############
+
+    with torch.no_grad():
+        for start in tqdm(range(0, data.size(0), args.batch_size), desc="Imputing"):
+            batch_data = data[start:start + args.batch_size].clone()
+            batch_mask = mask[start:start + args.batch_size]
+
+            # Set masked positions to 0 for the model input
+            batch_data[batch_mask] = 0
+
+            # Generate imputations
+            samples_params = model.generate_samples_params(
+                batch_data,
+                batch_mask,
+                args.num_imputations
+            )
+
+            batch_zeroed = batch_data.clone()
+            batch_zeroed[batch_mask.bool()] = batch_data[batch_mask.bool()]
+            batch_zeroed[~batch_mask.bool()] = 0
+            
+            #print('Done first for loop!!!')
+
+            # samples_params is usually a tuple of (means, stds, logits) depending on var type
+            # We take means for continuous, argmax for categorical
+            batch_imputations = []
+            for sample_i in range(args.num_imputations):
+                sample_params = samples_params[:, sample_i]
+                sample = networks['sampler'](sample_params)
+                sample[batch_mask.bool()] = 0
+                sample += batch_zeroed
+                results[sample_i].append(sample.cpu())
+                #print('Done second for loop!!!')
+                #imputed_batch = model.sample_from_params(samples_params, sample_i)
+                #imputed_batch = sample_from_params(samples_params[:, sample_i], one_hot_max_sizes)
+                #generate_samples_params
+                #imputed_batch = imputed_batch.cpu().numpy()
+                #batch_imputations.append(imputed_batch)
+
+    for i in range(len(results)):
+        results[i] = torch.cat(results[i]).unsqueeze(1)
+    result = torch.cat(results, 1)
+    result = result.view(result.shape[0] * result.shape[1], result.shape[2])
+    result = result * norm_std[None] + norm_mean[None]
+    np.savetxt(args.output_file, result.numpy(), delimiter='\t')
+    print(f"Imputations saved to {args.output_file}")
+
+############
+
+The current 
+
+The first few rows of the test data (marfan_test.tsv) are as follows
+
+61.7479452054795	24	26	36	160	29	33	150	105	0	0	0	nan	0	nan	0	nan	0	1	4
+35.813698630137	28	26	30	183	27	43	193	67	0	0	0	0	0	nan	0	nan	0	0	3
+nan	0	nan	nan	nan	0	43	191	70	0	0	0	0	0	nan	0	3	0	0	3
+55.3178082191781	21	28	27	170	28	35	183	62	0	0	0	0	0	nan	0	nan	0	1	4
+8.40821917808219	15	15	16	132.5	15	20	125	25	0	1	0	0	0	0	0	nan	0	0	4
+
+The current imputation model gives the following result for the same rows (where it is only meant to be imputing column 0 and leaving the others)
+
+-81.2516021728516	255.660858154297	194.993286132813	216.567932128906	5420.74951171875	354.960083007813	537.267578125	4565.97607421875	1779.2001953125	0	0	0	0	0	nan	0	nan	0	0	3
+386.301605224609	19.9667892456055	nan	nan	nan	23.6261138916016	537.267578125	4520.48095703125	1856.12329101562	0	0	0	0	0	nan	0	3	0	0	3
+-38.0997848510742	196.737335205078	208.458374023437	197.778854370117	5047.7158203125	367.231689453125	443.637268066406	4338.5	1650.99499511719	0	0	0	0	0	nan	0	nan	0	1	4
+-92.2197875976562	146.231475830078	120.935264587402	128.885604858398	3971.65673828125	207.700546264648	268.080383300781	3019.13842773437	702.276550292969	0	1	0	0	0	0	0	nan	0	0	4
+-85.3140335083008	163.066772460938	161.330535888672	141.411651611328	4330.3427734375	367.231689453125	268.080383300781	3405.84790039062	881.763793945312	0	1	0	0	0	0	0	1	0	0	4
+
+So you can see that the imputation appears to be missing the first row, and also why is it not returning the same values for the known columns (ie all the other columns except for column 0)? Why do the results seem to be out by a factor of 10??
+
+Here is the current imputation code:
+
+import argparse
+import torch
+import pandas as pd
+import pickle
+import numpy as np
+from tqdm import tqdm
+
+from VAEAC import VAEAC  # your VAEAC class
+#from train_utils import get_dataloader  # assuming you have this helper
+from torch.utils.data import DataLoader
+from imputation_networks import get_imputation_networks
+#from prob_utils import sample_from_params
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Conditional imputation with trained VAEAC.")
+    parser.add_argument("--input_file", type=str, required=True, help="Path to input TSV/CSV file.")
+    parser.add_argument("--output_file", type=str, required=True, help="Path to save imputed file.")
+    parser.add_argument("--model_file", type=str, required=True, help="Path to saved VAEAC .pt file.")
+    parser.add_argument("--metadata_file", type=str, required=True, help="Path to saved metadata .pkl file.")
+    parser.add_argument("--mask_columns", type=int, nargs="+", required=True,
+                        help="Column indices to mask for conditional imputation.")
+    parser.add_argument("--num_imputations", type=int, default=10, help="Number of imputations per sample.")
+    parser.add_argument("--batch_size", type=int, default=64, help="Batch size for imputation.")
+    args = parser.parse_args()
+
+    # ---- Load data ----
+    df = pd.read_csv(args.input_file, sep="\t",header=0)
+    print(f"Loaded data shape: {df.shape}")
+
+    # ---- Load metadata ----
+    with open(args.metadata_file, "rb") as f:
+        meta = pickle.load(f)
+
+    #one_hot_max_sizes = metadata["one_hot_max_sizes"]
+    one_hot_max_sizes = meta['one_hot_max_sizes']
+    norm_mean = meta['norm_mean']
+    norm_std = meta['norm_std']
+    batch_size = meta['batch_size']
+    vlb_scale_factor = meta['vlb_scale_factor']
+
+    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+
+    # ---- Prepare tensors ----
+    data_np = df.values.astype(np.float32)
+    data = torch.tensor(data_np, dtype=torch.float32, device=device)
+
+    # ---- Create mask ----
+    mask = torch.zeros_like(data, dtype=torch.bool, device=device)  # False = observed, True = missing
+    for col in args.mask_columns:
+        mask[:, col] = True
+
+    # ---- Load trained model ----
+    #model = VAEAC(one_hot_max_sizes)
+    
+    networks = get_imputation_networks(one_hot_max_sizes)
+    
+    model = VAEAC(
+        networks['reconstruction_log_prob'],
+        networks['proposal_network'],
+        networks['prior_network'],
+        networks['generative_network']
+    )
+    model.load_state_dict(torch.load(args.model_file, map_location=device))
+    model.to(device)
+    model.eval()
+
+    # ---- Imputation ----
+    #imputations = []
+    results = [[] for _ in range(args.num_imputations)]
+    with torch.no_grad():
+        for start in tqdm(range(0, data.size(0), args.batch_size), desc="Imputing"):
+            batch_data = data[start:start + args.batch_size].clone()
+            batch_mask = mask[start:start + args.batch_size]
+
+            # Model input: masked positions set to 0
+            batch_input = batch_data.clone()
+            batch_input[batch_mask] = 0
+
+            # Get generative distribution parameters
+            samples_params = model.generate_samples_params(
+                batch_input,
+                batch_mask,
+                args.num_imputations
+            )
+
+            # For each imputation sample
+            for sample_i in range(args.num_imputations):
+                sample_params = samples_params[:, sample_i]
+                imputed_values = networks['sampler'](sample_params)
+
+                # Start from original batch and replace masked entries only
+                final_sample = batch_data.clone()
+                final_sample[batch_mask] = imputed_values[batch_mask]
+
+                results[sample_i].append(final_sample.cpu())
+
+    for i in range(len(results)):
+        results[i] = torch.cat(results[i]).unsqueeze(1)
+    result = torch.cat(results, 1)
+    result = result.view(result.shape[0] * result.shape[1], result.shape[2])
+    result = result * norm_std[None] + norm_mean[None]
+    np.savetxt(args.output_file, result.numpy(), delimiter='\t')
+    print(f"Imputations saved to {args.output_file}")
+
+if __name__ == "__main__":
+    main()
+
+######
+
+I ran the following command: python ../conditional_impute.py --input_file train_test_split/marfan_test.tsv --output_file imputations/marfan_test_conditional_col1.tsv --model_file models/marfan_vaeac.pt --metadata_file models/marfan_meta.pkl --mask_columns 0 --num_imputations 1
+
+Please let me know if you want to see other code referenced above that might give rise to the problem, or any other information that would be helpful.

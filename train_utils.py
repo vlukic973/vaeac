@@ -1,6 +1,6 @@
 import torch
 from tqdm import tqdm
-
+import numpy as np
 
 def extend_batch(batch, dataloader, batch_size):
     """
@@ -12,6 +12,7 @@ def extend_batch(batch, dataloader, batch_size):
     while batch.shape[0] != batch_size:
         dataloader_iterator = iter(dataloader)
         nw_batch = next(dataloader_iterator)
+        #nw_batch = torch.tensor(np.array(nw_batch))
         if nw_batch.shape[0] + batch.shape[0] > batch_size:
             nw_batch = nw_batch[:batch_size - batch.shape[0]]
         batch = torch.cat([batch, nw_batch], 0)
@@ -62,3 +63,30 @@ def get_validation_iwae(val_dataloader, mask_generator, batch_size,
         if verbose:
             iterator.set_description('Validation IWAE: %g' % avg_iwae)
     return float(avg_iwae)
+    
+def get_per_patient_iwae(dataloader, mask_generator, batch_size,
+                         model, num_samples, verbose=False):
+    """
+    Compute per-patient IWAE log likelihoods for the dataset.
+    Returns a list of floats (one per row/patient).
+    """
+    all_iwaes = []
+    iterator = dataloader
+    if verbose:
+        iterator = tqdm(iterator)
+
+    for batch in iterator:
+        #init_size = batch.shape[0]
+        batch_data, batch_mask = batch
+        init_size = batch_data.shape[0]
+        #batch = extend_batch(batch, dataloader, batch_size)
+        batch_data, batch_mask = extend_batch_tuple([batch_data, batch_mask],
+                                                dataloader, batch_size)
+
+        with torch.no_grad():
+            # returns a tensor of shape (batch_size,)
+            #iwae = model.batch_iwae(batch, mask, num_samples)[:init_size]
+            iwae = model.batch_iwae(batch_data, batch_mask, num_samples)[:init_size]
+            all_iwaes.extend(iwae.cpu().numpy().tolist())
+
+    return all_iwaes
